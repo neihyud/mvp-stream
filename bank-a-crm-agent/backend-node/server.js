@@ -1,6 +1,7 @@
 const express = require('express');
 const cors = require('cors');
 const { Pool } = require('pg');
+const { createClient } = require('@supabase/supabase-js');
 const crypto = require('crypto');
 require('dotenv').config();
 
@@ -10,33 +11,46 @@ const port = process.env.PORT || 8000;
 app.use(cors());
 app.use(express.json());
 
-// 1. Cấu hình kết nối PostgreSQL
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL || 'postgresql://banka:bankasecret@db:5432/crm_agent'
-});
+// 1. Cấu hình cơ sở dữ liệu (Tích hợp Supabase hoặc Local Postgres)
+const supabaseUrl = process.env.SUPABASE_URL;
+const supabaseKey = process.env.SUPABASE_KEY;
+const useSupabase = !!(supabaseUrl && supabaseKey);
 
-// Khởi tạo DB Schema (Audit Log Table)
-const initDb = async () => {
-  try {
-    await pool.query(`
-      CREATE TABLE IF NOT EXISTS audit_logs (
-        id SERIAL PRIMARY KEY,
-        audit_id VARCHAR(50) UNIQUE NOT NULL,
-        user_id VARCHAR(50) NOT NULL,
-        prompt TEXT NOT NULL,
-        response_preview TEXT,
-        model VARCHAR(50),
-        tokens_used INT DEFAULT 0,
-        latency_ms INT DEFAULT 0,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-      );
-    `);
-    console.log("PostgreSQL Table 'audit_logs' initialized successfully.");
-  } catch (err) {
-    console.error("Failed to initialize PostgreSQL table:", err);
-  }
-};
-initDb();
+let pool = null;
+let supabase = null;
+
+if (useSupabase) {
+  console.log("Supabase credentials detected. Connecting to Supabase Client...");
+  supabase = createClient(supabaseUrl, supabaseKey);
+} else {
+  console.log("No Supabase configuration found. Falling back to local PostgreSQL pool...");
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL || 'postgresql://banka:bankasecret@db:5432/crm_agent'
+  });
+
+  // Khởi tạo DB Schema (Audit Log Table) cho local PostgreSQL
+  const initDb = async () => {
+    try {
+      await pool.query(`
+        CREATE TABLE IF NOT EXISTS audit_logs (
+          id SERIAL PRIMARY KEY,
+          audit_id VARCHAR(50) UNIQUE NOT NULL,
+          user_id VARCHAR(50) NOT NULL,
+          prompt TEXT NOT NULL,
+          response_preview TEXT,
+          model VARCHAR(50),
+          tokens_used INT DEFAULT 0,
+          latency_ms INT DEFAULT 0,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+      `);
+      console.log("Local PostgreSQL Table 'audit_logs' initialized successfully.");
+    } catch (err) {
+      console.error("Failed to initialize PostgreSQL table:", err);
+    }
+  };
+  initDb();
+}
 
 // 2. HTTP Endpoint cho SSE Chat (Proxy/Gateway)
 app.post('/api/v1/chat', async (req, res) => {
@@ -77,20 +91,16 @@ app.post('/api/v1/chat', async (req, res) => {
     let buffer = "";
 
     for await (const chunk of response.body) {
-      // Giải mã chunk nhị phân thành text
       const textChunk = decoder.decode(chunk, { stream: true });
       buffer += textChunk;
 
-      // Xử lý gói tin SSE (chia theo dòng trống \n\n)
       const parts = buffer.split('\n\n');
-      buffer = parts.pop(); // Giữ lại phần chưa hoàn thành ở cuối buffer
+      buffer = parts.pop();
 
       for (const part of parts) {
         if (part.trim().startsWith('data:')) {
-          // Gửi trực tiếp chunk này về cho Frontend
           res.write(`${part}\n\n`);
 
-          // Phân tích dữ liệu JSON SSE để trích xuất metadata lưu audit log
           try {
             const rawData = part.replace(/^data:\s*/, '').trim();
             const parsed = JSON.parse(rawData);
@@ -102,24 +112,42 @@ app.post('/api/v1/chat', async (req, res) => {
               modelName = parsed.metadata?.model || 'unknown';
             }
           } catch (e) {
-            // Bỏ qua lỗi parse JSON cho các dòng không phải JSON chuẩn
+            // Ignore parse errors
           }
         }
       }
     }
 
-    // Kết thúc stream gửi về FE
     res.write(`data: ${JSON.stringify({ type: 'end', audit_id })}\n\n`);
     res.end();
 
-    // 4. Lưu Audit Log vào PostgreSQL khi stream kết thúc thành công
+    // 4. Lưu Audit Log khi stream kết thúc thành công
     const latency_ms = Date.now() - start_time;
-    await pool.query(
-      `INSERT INTO audit_logs (audit_id, user_id, prompt, response_preview, model, tokens_used, latency_ms)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-      [audit_id, user_id, message, fullResponse.substring(0, 200) + '...', modelName, tokensUsed, latency_ms]
-    );
-    console.log(`[AuditLog] Logged transaction: ${audit_id} (Latency: ${latency_ms}ms, Tokens: ${tokensUsed})`);
+
+    if (useSupabase) {
+      const { error } = await supabase
+        .from('audit_logs')
+        .insert([
+          {
+            audit_id,
+            user_id,
+            prompt: message,
+            response_preview: fullResponse.substring(0, 200) + '...',
+            model: modelName,
+            tokens_used: tokensUsed,
+            latency_ms
+          }
+        ]);
+      if (error) throw error;
+      console.log(`[Supabase AuditLog] Saved transaction: ${audit_id}`);
+    } else {
+      await pool.query(
+        `INSERT INTO audit_logs (audit_id, user_id, prompt, response_preview, model, tokens_used, latency_ms)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [audit_id, user_id, message, fullResponse.substring(0, 200) + '...', modelName, tokensUsed, latency_ms]
+      );
+      console.log(`[Local AuditLog] Saved transaction: ${audit_id} (Latency: ${latency_ms}ms, Tokens: ${tokensUsed})`);
+    }
 
   } catch (error) {
     console.error(`[Error] Proxy Stream failed:`, error);
@@ -131,15 +159,25 @@ app.post('/api/v1/chat', async (req, res) => {
 // Endpoint phụ: Xem lịch sử Audit Log ngay trên UI Demo
 app.get('/api/v1/audit-logs', async (req, res) => {
   try {
-    const result = await pool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 50');
-    res.json(result.rows);
+    if (useSupabase) {
+      const { data, error } = await supabase
+        .from('audit_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(50);
+      if (error) throw error;
+      res.json(data || []);
+    } else {
+      const result = await pool.query('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 50');
+      res.json(result.rows);
+    }
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
 
 app.get('/health', (req, res) => {
-  res.json({ status: "ok", service: "node-gateway" });
+  res.json({ status: "ok", service: "node-gateway", storage: useSupabase ? "supabase" : "postgres" });
 });
 
 app.listen(port, () => {
