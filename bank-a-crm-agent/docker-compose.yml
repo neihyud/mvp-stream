@@ -1,0 +1,65 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgres:15-alpine
+    container_name: banka-db
+    ports:
+      - "5432:5432"
+    environment:
+      - POSTGRES_USER=banka
+      - POSTGRES_PASSWORD=bankasecret
+      - POSTGRES_DB=crm_agent
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U banka -d crm_agent"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  backend-python:
+    build:
+      context: ./backend-python
+      dockerfile: Dockerfile
+    container_name: banka-python-worker
+    ports:
+      - "8001:8001"
+    volumes:
+      - ./backend-python:/app
+
+  backend-node:
+    build:
+      context: ./backend-node
+      dockerfile: Dockerfile
+    container_name: banka-node-gateway
+    ports:
+      - "8000:8000"
+    environment:
+      - PORT=8000
+      - DATABASE_URL=postgresql://banka:bankasecret@db:5432/crm_agent
+      - PYTHON_WORKER_URL=http://backend-python:8001/api/v1/chat/stream
+    volumes:
+      - ./backend-node:/app
+      - /app/node_modules
+    depends_on:
+      db:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: banka-frontend
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8000
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    depends_on:
+      - backend-node
+
+volumes:
+  pgdata:
